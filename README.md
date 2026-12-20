@@ -36,27 +36,50 @@ Speech recognition depends on browser support. The live site serves the frontend
 ### Other workflows
 
 - **Questionnaire screening** — The API validates categorical answers, encodes them, and arranges the features in the order expected by the trained classifier. Unsupported categories return a validation error.
-- **Attention monitoring** — OpenCV and dlib process webcam frames and facial landmarks. Gaze direction is a limited visual signal and does not establish what a person is thinking or feeling.
+- **Attention monitoring** — OpenCV process webcam frames and facial landmarks. Gaze direction is a limited visual signal and does not establish what a person is thinking or feeling.
 - **AI companion** — Separate endpoints generate practice lessons and conversational responses. Review generated content before using it in a learning activity.
 - **Progress analytics** — The dashboard includes views for previous activities, recommendations, and session summaries.
 
 ## Architecture
 
-![AutiScan system architecture showing the React frontend, Flask API, Firebase, AI services, and model files](./assets/2.png)
+AutiScan uses one public port. Express serves the React app and passes API requests to a Python worker running on the same machine.
+
+```mermaid
+flowchart TD
+    UI["React dashboard · TypeScript"] <-->|Speech input and playback| Speech["Web Speech API"]
+    UI <-->|Sign-in| Auth["Firebase Authentication"]
+    UI <-->|HTTP · /api/*| Server["Express · server.ts"]
+    Server -->|Worker unavailable| Backup["Route-specific fallback or error"]
+    Server <-->|JSON over stdin and stdout| Worker["Flask worker · app.py"]
+    Worker -->|Questionnaire| Model["Screening classifier"]
+    Worker -->|Camera frame| Vision["OpenCV face and gaze analysis"]
+    Worker -->|Session data| Rec["Activity recommendations"]
+    Worker -->|Lessons, stories and chat| AI["AI companion"]
+    AI -->|When configured| Groq["Groq API"]
+```
+
+### From camera frame to dashboard
+
+1. The [browser API client](./src/services/api.ts) sends an encoded frame to `POST /api/attention`.
+2. [Express](./server.ts) removes the `/api` prefix, assigns a request ID, and writes the request to the Python worker.
+3. [Flask](./app.py) decodes the frame and passes it to [OpenCV](./eye_tracking.py). Invalid frames return HTTP 400.
+4. Express matches the response to the pending request by ID and returns the result to the dashboard.
+
+The questionnaire follows a separate path through `/api/predict`. Camera frames are not inputs to the questionnaire classifier.
+
+### Components
 
 | Layer | Implementation |
 | --- | --- |
 | Web client | [React and TypeScript routes](./src/App.tsx), Vite, Tailwind CSS |
 | Speech | [Browser speech synthesis and recognition](./src/services/speechService.ts) |
 | API and events | [Flask and Flask-SocketIO](./app.py) with a [Socket.IO client](./src/services/socket.ts) |
-| Computer vision | [OpenCV and dlib landmark tracking](./eye_tracking.py) |
+| Computer vision | [OpenCV frame analysis](./eye_tracking.py) |
 | Screening | [Model training](./train_model.py), serialized classifier, and categorical encoders |
 | Learning activities | [Recommendation engine](./recommendation_engine.py), [AI companion](./ai_companion_engine.py), and [activity suggestions](./ai_therapy_generator.py) |
 | Account services | [Firebase configuration](./src/config/firebase.ts) |
 
-### How a request moves through the system
-
-The questionnaire and camera workflows use different inputs. The questionnaire sends structured answers to `POST /predict`. The camera workflow reads frames from the device attached to the Python server. A separate recommendation engine accepts session data through either `POST /analyze` or the `live_analysis` Socket.IO event.
+**Fallback behavior** — If the worker is unavailable, Express handles each route separately. For example, the story endpoint can return a predefined story, while the chat endpoint reports that its backend is unavailable.
 
 <details>
 <summary><strong>View the project structure diagram</strong></summary>
@@ -69,78 +92,42 @@ The diagram is a high-level overview. The commands below use the root-level Reac
 
 ## Run locally
 
-Use Node.js with npm, Python 3.11 as a starting point, and a browser with Web Speech API support. Building dlib from source may require CMake and a C++ compiler.
-
-### 1. Clone the repository
+Use Node.js with npm and Python 3.11. Run these commands from a terminal on macOS or Linux.
 
 ```bash
 git clone https://github.com/tusharbanga/AutiScan.git
 cd AutiScan
+npm install
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
-### 2. Start the web client
+For AI generation, set `GROQ_API_KEY` in the server environment before starting the app. Keep it out of client code and version control. For an independent deployment, configure [Firebase](./src/config/firebase.ts) for your project.
 
 ```bash
-npm install
 npm run dev
 ```
 
-Open [localhost:8080](http://localhost:8080). For an independent deployment, point [the Firebase configuration](./src/config/firebase.ts) at your own project.
-
-### 3. Prepare the Python environment
-
-Open another terminal in the repository root. These commands use macOS or Linux.
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements-backend.txt
-python -m pip install eventlet dlib scipy joblib requests
-```
-
-The extra packages cover imports that are not explicitly listed in the backend requirements file. Keep the model files and the `models/` directory in their original locations. Only load trusted pickle and joblib files.
-
-### 4. Configure the AI services
-
-Before running the backend, replace the hardcoded Groq key assignment in both `ai_companion_engine.py` and `ai_therapy_generator.py` with the following Python code.
-
-```python
-import os
-
-GROQ_API_KEY = os.environ["GROQ_API_KEY"]
-```
-
-Set `GROQ_API_KEY` in the backend environment using your own secret manager. Setting the variable alone will not override a hardcoded assignment. Keep credentials out of the frontend and version control.
-
-### 5. Start the backend
-
-```bash
-python app.py
-```
-
-Check [localhost:5002/health](http://localhost:5002/health). The Socket.IO client also targets `http://localhost:5002` by default.
-
-> [!NOTE]
-> The backend opens camera device `0` at startup. For local camera testing, run it on the computer with the webcam. Hosting Flask on a remote server does not give it access to a visitor’s webcam.
+Open [localhost:3000](http://localhost:3000) and check [API health](http://localhost:3000/api/health). Express starts the Python worker automatically and looks for the interpreter in `.venv`. Set `PYTHON_EXECUTABLE` to override it.
 
 ## API reference
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| GET | `/health` | Check service availability |
-| POST | `/predict` | Run the questionnaire classifier |
-| GET | `/attention` | Read and analyze a server-side camera frame |
-| POST | `/analyze` | Generate recommendations from session data |
-| POST | `/generate-lesson` | Create a learning activity |
-| POST | `/live-chat` | Generate a companion response |
-
-For real-time updates, emit `live_analysis` and listen for `live_results`. The server returns either analysis data or an error message through the same event.
+| GET | `/api/health` | Check service availability |
+| POST | `/api/predict` | Run the questionnaire classifier |
+| POST | `/api/attention` | Analyze a browser-supplied camera frame |
+| POST | `/api/analyze` | Generate recommendations from session data |
+| POST | `/api/generate-lesson` | Create a learning activity |
+| POST | `/api/live-chat` | Generate a companion response |
+| POST | `/api/generate-story` | Generate a practice story |
 
 ## Development notes
 
 - Run `npm run build` from the repository root to produce the web build.
 - Review the API URLs and Socket.IO origin before deploying the frontend separately.
-- Disable Flask debug mode, restrict allowed origins, and review authentication and data retention before handling sensitive information.
+- Restrict allowed origins, and review authentication and data retention before handling sensitive information.
 
 ---
 
