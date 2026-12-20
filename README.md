@@ -131,4 +131,4 @@ Open [localhost:3000](http://localhost:3000) and check [API health](http://local
 
 ---
 
-Built by [Tushar Banga](https://github.com/tusharbanga)
+Built by [Tanishttha Sehgal](https://github.com/Tanishttha)
